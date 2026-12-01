@@ -819,6 +819,136 @@ function parseSchedule(raw) {
   return days.filter(d => d.date || d.weekday || d.feast || d.services.length);
 }
 
+// ── Вставка таблицы из Word / Excel / Google Таблиц ──
+// В буфере кроме голого текста лежит сама таблица (text/html). По клеткам видно, где кончается
+// время и начинаются службы, поэтому «8:40 / 17:00» в одной клетке и «Часы. Литургия / Исповедь»
+// в соседней сводим попарно и пишем в поле обычными строками — их матушка видит и может поправить.
+const MES_KOROTKO = { янв: 'января', фев: 'февраля', мар: 'марта', апр: 'апреля', май: 'мая', мая: 'мая', июн: 'июня',
+  июл: 'июля', авг: 'августа', сен: 'сентября', окт: 'октября', ноя: 'ноября', дек: 'декабря' };
+const tolkoVremyaRe = /^\d{1,2}[:.]\d{2}$/;
+
+// Строки клетки. С пустыми строками внутри — ими в Word выравнивают службы напротив времени.
+function strokiKletkiSPustymi(td) {
+  const c = td.cloneNode(true);
+  // переносы строк в самом коде HTML (Word режет его по 80 знаков) — это пробел, а не новая строка
+  const hod = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+  for (let t = hod.nextNode(); t; t = hod.nextNode()) t.nodeValue = t.nodeValue.replace(/\s+/g, ' ');
+  // пустой абзац — ровно одна пустая строка, сколько бы <br> в нём ни было; <br> в конце абзаца — лишний
+  c.querySelectorAll('p, div, li').forEach(el => {
+    if (!el.textContent.replace(/ /g, ' ').trim()) { el.replaceChildren(); return; }
+    let z = el.lastChild;
+    while (z && z.nodeType === 3 && !z.nodeValue.trim()) z = z.previousSibling;
+    if (z && z.nodeName === 'BR') z.remove();
+  });
+  c.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+  c.querySelectorAll('p, div, li, h1, h2, h3, h4, h5, h6').forEach(el => el.append('\n'));
+  const s = c.textContent.replace(/ /g, ' ').replace(/\n$/, '').split('\n').map(x => x.replace(/\s+/g, ' ').trim());
+  while (s.length && !s[0]) s.shift();
+  while (s.length && !s[s.length - 1]) s.pop();
+  return s;
+}
+
+// абзацы в клетке праздника: «Свт. Николая» ↵ «Прп. Саввы» → через точку, перенос посреди фразы → пробелом
+function skleit(stroki) {
+  return stroki.reduce((a, s) => !a ? s : (/[.,;:!?»)]$/.test(a) || !/^[А-ЯЁA-Z«]/.test(s) ? `${a} ${s}` : `${a}. ${s}`), '');
+}
+
+// «04.12», «4.12.2026», «4 дек.», «04-дек» в клетке даты → «4 декабря»
+function datuSlovami(s) {
+  let m = s.match(/^(\d{1,2})\.(\d{1,2})(\.\d{2,4})?(?=\s|$|,)/);
+  if (m && +m[2] >= 1 && +m[2] <= 12) return `${+m[1]} ${MONTHS[+m[2] - 1]}` + s.slice(m[0].length);
+  m = s.match(/^(\d{1,2})[\s.-]*(янв|фев|мар|апр|мая|май|июн|июл|авг|сен|окт|ноя|дек)[а-яё]*\.?(\s*\d{4}\s*г?\.?)?/i);
+  if (m && !dateRe.test(s)) return `${+m[1]} ${MES_KOROTKO[m[2].toLowerCase()]}` + s.slice(m[0].length);
+  return s;
+}
+
+function krasnyy(cvet) {
+  cvet = (cvet || '').trim().toLowerCase();
+  if (!cvet) return false;
+  if (/^(red|crimson|darkred|firebrick|maroon)$/.test(cvet)) return true;
+  let r, g, b, m;
+  if ((m = cvet.match(/^#?([0-9a-f]{6})$/))) [r, g, b] = [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16));
+  else if ((m = cvet.match(/^#([0-9a-f]{3})$/))) [r, g, b] = [...m[1]].map(h => parseInt(h + h, 16));
+  else if ((m = cvet.match(/rgba?\(\s*(\d+)\D+(\d+)\D+(\d+)/))) [r, g, b] = [+m[1], +m[2], +m[3]];
+  else return false;
+  return r >= 150 && g < 90 && b < 90;
+}
+
+function tablicaVTekst(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const tab = [...doc.querySelectorAll('table')].find(t => !t.parentElement.closest('table'));
+  if (!tab) return null;
+  // Excel кладёт цвет в классы (.xl65{color:red}), Word и Google — прямо в style
+  const krasnyeKlassy = new Set();
+  doc.querySelectorAll('style').forEach(st => {
+    for (const m of st.textContent.matchAll(/\.([\w-]+)\s*\{(?:[^}]*?[;\s])?color:\s*([^;}\s]+)/g)) if (krasnyy(m[2])) krasnyeKlassy.add(m[1]);
+  });
+  const krasnayaStroka = tr => [tr, ...tr.querySelectorAll('*')].some(el =>
+    (el.textContent || '').trim() && (
+      krasnyy(el.style && el.style.color) || krasnyy(el.getAttribute('color')) ||
+      [...(el.classList || [])].some(k => krasnyeKlassy.has(k))));
+
+  const vyhod = [];
+  let bylaData = false;
+  [...tab.rows].filter(tr => tr.closest('table') === tab).forEach(tr => {
+    const syrye = [...tr.cells].map(strokiKletkiSPustymi).filter(k => k.length);
+    const kletki = syrye.map(k => k.filter(Boolean));
+    if (!kletki.length) return;
+    kletki[0] = kletki[0].map(datuSlovami);
+    const vse = kletki.flat().join(' ');
+    const estData = dateRe.test(kletki[0][0]) || kletki.some(k => dateRe.test(k[0]));
+    const estVremya = kletki.some(k => k.some(s => timeSplitRe.test(s)));
+    // шапка «Дата | Праздник | Время» и всё до первой даты, строки «Декабрь 2026», «Расписание богослужений»
+    if (!estData && !bylaData) return;
+    if (!estVremya && /^(январь|февраль|март|апрель|май|июнь|июль|август|сентябрь|октябрь|ноябрь|декабрь)(\s+\d{4})?(\s*г(ода|\.)?)?$/i.test(vse)) return;
+    if (!estVremya && /^расписание/i.test(vse)) return;
+    if (estData) bylaData = true;
+
+    const stroki = [];
+    for (let i = 0; i < kletki.length; i++) {
+      const k = kletki[i], dalshe = kletki[i + 1];
+      if (k.every(s => tolkoVremyaRe.test(s)) && dalshe && !dalshe.every(s => tolkoVremyaRe.test(s))) {
+        // клетка «время» столбиком + клетка «службы» столбиком → попарно
+        const sT = syrye[i], sD = syrye[i + 1];
+        if (sT.length === sD.length && sT.length > k.length) {
+          // выровнено пустыми строками: службе принадлежат строки от её времени до следующего
+          const mesta = sT.map((x, j) => x ? j : -1).filter(j => j >= 0);
+          mesta.forEach((m, j) => stroki.push(`${sT[m]} ${skleit(sD.slice(m, mesta[j + 1]).filter(Boolean))}`.trim()));
+        } else {
+          k.forEach((t, j) => {
+            const opis = j < k.length - 1 ? (dalshe[j] || '') : skleit(dalshe.slice(j));
+            stroki.push(`${t} ${opis}`.trim());
+          });
+        }
+        i++;
+      } else if (k.some(s => timeSplitRe.test(s))) {
+        stroki.push(...k);              // «8:40 Часы. Литургия» уже вместе — каждую строку отдельно
+      } else {
+        stroki.push(skleit(k));
+      }
+    }
+    if (estData && krasnayaStroka(tr) && stroki.length) stroki[0] = '*' + stroki[0];
+    if (estData && vyhod.length) vyhod.push('');
+    vyhod.push(...stroki);
+  });
+  return bylaData ? vyhod.join('\n') : null;
+}
+
+$('scheduleText').addEventListener('paste', e => {
+  const html = e.clipboardData && e.clipboardData.getData('text/html');
+  if (!html || !/<table/i.test(html)) return;      // не таблица — обычная вставка
+  let tekst = null;
+  try { tekst = tablicaVTekst(html); } catch (_) { tekst = null; }
+  if (!tekst) return;
+  e.preventDefault();
+  const ta = e.target, a = ta.selectionStart, b = ta.selectionEnd;
+  const do_ = ta.value.slice(0, a), posle = ta.value.slice(b);
+  const vstavka = (do_ && !do_.endsWith('\n\n') ? (do_.endsWith('\n') ? '\n' : '\n\n') : '') + tekst + (posle && !posle.startsWith('\n') ? '\n\n' : '');
+  ta.value = do_ + vstavka + posle;
+  ta.selectionStart = ta.selectionEnd = (do_ + vstavka).length;
+  render();
+});
+
 const WEEKDAY_NAMES = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
 
 // «2 ноября» → «2026-11-02». Год в расписании не пишут: берём ближайший к сегодняшнему дню —
